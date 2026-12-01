@@ -373,20 +373,17 @@ test('a message queued in a side chat is sent when the panel is opened again aft
   await sideChat.getByRole('button', { name: 'Close', exact: true }).click();
   await expect(page.getByRole('region', { name: 'Side chat' })).toHaveCount(0);
 
-  /** It runs to its end on the server, and nothing is sent meanwhile. */
+  /** It runs to its end on the server, and nothing is sent meanwhile.
+   * Status can return 503 while terminal persistence is pending. Retry the whole assertion:
+   * expect.poll stops if requestJson throws instead of returning an active value. */
   const token = await getAccessToken(page);
-  await expect
-    .poll(
-      async () =>
-        (
-          await requestJson<{ active?: boolean }>(page, {
-            path: `/api/agents/chat/status/${conversationId}`,
-            token,
-          })
-        ).active,
-      { timeout: 90_000, intervals: [1_000] },
-    )
-    .toBe(false);
+  await expect(async () => {
+    const status = await requestJson<{ active?: boolean }>(page, {
+      path: `/api/agents/chat/status/${conversationId}`,
+      token,
+    });
+    expect(status.active).toBe(false);
+  }).toPass({ timeout: 90_000, intervals: [1_000] });
   expect(starts).toHaveLength(1);
 
   /** Opened again: its reply is read from what the server stored, and the queue goes out. */
