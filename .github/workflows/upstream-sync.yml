@@ -1,0 +1,98 @@
+name: Review upstream sync
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: 'Create a candidate branch and review PR (never merge or deploy)'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: upstream-sync-dev
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    if: github.repository == 'biz-direct/LibreChat' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      status: ${{ steps.merge.outputs.status }}
+      base: ${{ steps.merge.outputs.base }}
+      upstream: ${{ steps.merge.outputs.upstream }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Simulate safe merges
+        run: node --test .github/scripts/upstream-sync.test.mjs
+      - name: Fetch public histories without credentials
+        env:
+          TARGET: dev
+        run: |
+          set -euo pipefail
+          [[ "$TARGET" == dev || "$TARGET" == main ]]
+          git fetch --no-tags https://github.com/biz-direct/LibreChat.git "refs/heads/$TARGET:refs/sync/base"
+          git fetch --no-tags https://github.com/LibreChat-AI/LibreChat.git refs/heads/main:refs/sync/upstream
+      - name: Prepare merge without running upstream code
+        id: merge
+        run: bash -c "$(git show "$GITHUB_SHA":.github/scripts/upstream-sync.sh)" -- refs/sync/base refs/sync/upstream >> "$GITHUB_OUTPUT"
+      - name: Report plan
+        env:
+          STATUS: ${{ steps.merge.outputs.status }}
+          BASE: ${{ steps.merge.outputs.base }}
+          UPSTREAM: ${{ steps.merge.outputs.upstream }}
+        run: |
+          printf '## Upstream sync\nStatus: %s\n\nTarget SHA: %s\n\nUpstream main SHA: %s\n\nNo target branch is changed. Publication requires a separate opt-in; merging and deploying remain manual.\n' "$STATUS" "$BASE" "$UPSTREAM" >> "$GITHUB_STEP_SUMMARY"
+
+  publish:
+    needs: plan
+    if: inputs.publish && needs.plan.outputs.status == 'ready'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Revalidate plan and prepare candidate
+        id: merge
+        env:
+          TARGET: dev
+          BASE: ${{ needs.plan.outputs.base }}
+          UPSTREAM: ${{ needs.plan.outputs.upstream }}
+        run: |
+          set -euo pipefail
+          [[ "$TARGET" == dev || "$TARGET" == main ]]
+          git fetch --no-tags https://github.com/biz-direct/LibreChat.git "refs/heads/$TARGET:refs/sync/base"
+          git fetch --no-tags https://github.com/LibreChat-AI/LibreChat.git refs/heads/main:refs/sync/upstream
+          test "$(git rev-parse refs/sync/base)" = "$BASE"
+          test "$(git rev-parse refs/sync/upstream)" = "$UPSTREAM"
+          bash -c "$(git show "$GITHUB_SHA":.github/scripts/upstream-sync.sh)" -- refs/sync/base refs/sync/upstream >> "$GITHUB_OUTPUT"
+      - name: Publish review branch and PR only
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: biz-direct/LibreChat
+          TARGET: dev
+          BRANCH: ${{ steps.merge.outputs.branch }}
+          BASE: ${{ steps.merge.outputs.base }}
+          UPSTREAM: ${{ steps.merge.outputs.upstream }}
+        run: |
+          set -euo pipefail
+          # setup-git uses an ephemeral credential helper, not a token in the remote URL.
+          gh auth setup-git
+          if git ls-remote --exit-code --heads origin "$BRANCH" >/dev/null; then
+            echo 'Candidate already exists; refusing to overwrite it. Inspect the existing branch/PR.' >&2
+            exit 1
+          fi
+          git -c core.hooksPath=/dev/null push origin "HEAD:refs/heads/$BRANCH"
+          body="Merge official LibreChat-AI/LibreChat main ($UPSTREAM) into $TARGET ($BASE), preserving fork commits. Clean merge simulated in Actions; upstream application code has not been executed or tested. Review dependency, configuration, migration, security and workflow changes before merging. No automatic merge or deployment is requested. Run required CI and a non-production smoke preview before a separate production approval."
+          gh pr create --base "$TARGET" --head "$BRANCH" --title 'chore: review official LibreChat upstream sync' --body "$body" | tee -a "$GITHUB_STEP_SUMMARY"
