@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { readdirSync, readFileSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { condition, interpolate } from './expressions.mjs';
-import { SUITES, plan, stale, supersede, verify } from './merge-gate.mjs';
+import { SUITES, hasRun, plan, stale, supersede, verify } from './merge-gate.mjs';
 
 const REPO = 'LibreChat-AI/LibreChat';
 const workflowsDir = new URL('../workflows/', import.meta.url);
@@ -403,6 +403,52 @@ test('plan reports the suites GitHub did not start and waits for late runs', asy
   Object.keys(polls).forEach((key) => delete polls[key]);
   const down = { 'backend-review.yml': new Error('HTTP 502') };
   await assert.rejects(plan({ started: started(down), sleep }), /HTTP 502/);
+});
+
+test('run lookup uses repository listing when filtered workflows are unregistered', async () => {
+  const sha = 'a'.repeat(40);
+  const queries = [];
+  const read = async (path) => {
+    queries.push(path);
+    return { workflow_runs: [{ path: '.github/workflows/playwright-mock.yml' }] };
+  };
+  assert.equal(await hasRun({ workflow: 'static-checks.yml', sha, read }), false);
+  assert.equal(await hasRun({ workflow: 'playwright-mock.yml', sha, read }), true);
+  assert.deepEqual(
+    queries,
+    Array(2).fill(`actions/runs?event=pull_request&head_sha=${sha}&per_page=100&page=1`),
+  );
+});
+
+test('run lookup checks later pages and matches exact workflow paths', async () => {
+  const pages = [];
+  const read = async (path) => {
+    pages.push(path);
+    return {
+      workflow_runs:
+        pages.length === 1
+          ? Array(100).fill({ path: '.github/workflows/not-static-checks.yml' })
+          : [{ path: '.github/workflows/static-checks.yml' }],
+    };
+  };
+  assert.equal(await hasRun({ workflow: 'static-checks.yml', sha: 'b'.repeat(40), read }), true);
+  assert.equal(pages.length, 2);
+  assert.match(pages[1], /&page=2$/);
+});
+
+test('run lookup does not turn API failures or malformed responses into passing gates', async () => {
+  for (const status of [401, 403, 404, 429, 502]) {
+    const read = async () => {
+      throw new Error(`HTTP ${status}`);
+    };
+    await assert.rejects(
+      hasRun({ workflow: 'static-checks.yml', sha: 'c'.repeat(40), read }),
+      new RegExp(`HTTP ${status}`),
+    );
+  }
+  await assert.rejects(
+    hasRun({ workflow: 'static-checks.yml', sha: 'c'.repeat(40), read: async () => ({}) }),
+  );
 });
 
 const queueRun = (id, head_branch, overrides = {}) => ({
