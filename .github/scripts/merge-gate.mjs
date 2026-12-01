@@ -192,17 +192,27 @@ function runVerify() {
   process.exitCode = 1;
 }
 
+/** Repository-level listing also works before a filtered workflow is registered in a fork. */
+export async function hasRun({ workflow, sha, read: request = read }) {
+  for (let page = 1; ; page++) {
+    const query = `event=pull_request&head_sha=${sha}&per_page=${RUNS_PAGE_SIZE}&page=${page}`;
+    const { workflow_runs: runs } = await request(`actions/runs?${query}`);
+    if (runs.some((run) => run.path === `.github/workflows/${workflow}`)) {
+      return true;
+    }
+    if (runs.length < RUNS_PAGE_SIZE) {
+      return false;
+    }
+  }
+}
+
 async function runPlan() {
   const sha = process.env.HEAD_SHA;
   if (!/^[0-9a-f]{40}$/.test(sha ?? '')) {
     throw new Error('HEAD_SHA must be the pull request head commit');
   }
   const contexts = await plan({
-    started: async (workflow) => {
-      const query = `event=pull_request&head_sha=${sha}&per_page=1`;
-      const { total_count: count } = await read(`actions/workflows/${workflow}/runs?${query}`);
-      return count > 0;
-    },
+    started: (workflow) => hasRun({ workflow, sha }),
   });
   appendFileSync(process.env.GITHUB_OUTPUT, `contexts=${JSON.stringify(contexts)}\n`);
   summarize([
