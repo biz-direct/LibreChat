@@ -6,10 +6,12 @@ force-pushes, merges a PR, or deploys the application. No scheduled trigger is e
 
 ## Maintainer prerequisites
 
-- The workflow must be reviewed and merged onto the fork's default branch before dispatch.
-- Choose an **existing** target branch. Repository policy normally requires `dev`.
-  At initial inspection this fork had only `main`; a maintainer must resolve that policy mismatch
-  before opening this workflow's implementation PR or publishing sync PRs against `main`.
+- The workflow must be reviewed into `dev`, then promoted by a separate reviewed PR to the
+  fork's default branch (`main`) before dispatch. GitHub requires manually dispatched workflows
+  to exist on the default branch; merging only the implementation PR into `dev` does not activate it.
+- The sync target is fixed to `dev`, created from the fork's existing `main` with maintainer
+  approval. Official `main` is the release source; official `dev` is not used. Promote tested
+  fork changes from `dev` to `main` through a separate reviewed PR, never through this workflow.
   The workflow does not create a target branch or change repository settings.
 - To publish, GitHub must allow Actions to create pull requests. Initial API inspection returned
   `can_approve_pull_request_reviews: false` (the combined create/approve setting).
@@ -20,8 +22,7 @@ force-pushes, merges a PR, or deploys the application. No scheduled trigger is e
 
 ## Run
 
-1. Dispatch **Review upstream sync** from the default branch, select the target, and leave
-   `publish` false. Read the summary and inspect the exact upstream SHA.
+1. Dispatch **Review upstream sync** from the default branch and leave `publish` false. Read the summary and inspect the exact upstream SHA.
 2. Dispatch again with `publish` true only when ready to propose changes. Each run simulates
    real Git merges. The publish job re-fetches both heads and fails if either changed since planning.
 3. Review the candidate PR: fork customizations are preserved by a merge commit. Divergence is

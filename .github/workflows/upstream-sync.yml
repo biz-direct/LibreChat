@@ -3,11 +3,6 @@ name: Review upstream sync
 on:
   workflow_dispatch:
     inputs:
-      target:
-        description: 'Existing fork branch (main requires a maintainer-approved policy exception)'
-        type: choice
-        options: [dev, main]
-        default: dev
       publish:
         description: 'Create a candidate branch and review PR (never merge or deploy)'
         type: boolean
@@ -17,7 +12,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: upstream-sync-${{ inputs.target }}
+  group: upstream-sync-dev
   cancel-in-progress: false
 
 jobs:
@@ -38,7 +33,7 @@ jobs:
         run: node --test .github/scripts/upstream-sync.test.mjs
       - name: Fetch public histories without credentials
         env:
-          TARGET: ${{ inputs.target }}
+          TARGET: dev
         run: |
           set -euo pipefail
           [[ "$TARGET" == dev || "$TARGET" == main ]]
@@ -71,7 +66,7 @@ jobs:
       - name: Revalidate plan and prepare candidate
         id: merge
         env:
-          TARGET: ${{ inputs.target }}
+          TARGET: dev
           BASE: ${{ needs.plan.outputs.base }}
           UPSTREAM: ${{ needs.plan.outputs.upstream }}
         run: |
@@ -86,7 +81,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: biz-direct/LibreChat
-          TARGET: ${{ inputs.target }}
+          TARGET: dev
           BRANCH: ${{ steps.merge.outputs.branch }}
           BASE: ${{ steps.merge.outputs.base }}
           UPSTREAM: ${{ steps.merge.outputs.upstream }}
