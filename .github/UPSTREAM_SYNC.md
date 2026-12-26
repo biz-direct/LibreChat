@@ -1,53 +1,59 @@
 # Review-only upstream sync
 
-`upstream-sync.yml` is intentionally manual, fork-specific, and independent of deployment.
-It proposes official `LibreChat-AI/LibreChat:main` changes; it never pushes to the target,
-force-pushes, merges a PR, or deploys the application. No scheduled trigger is enabled.
+`upstream-sync.yml` is manual, fork-specific, and independent of deployment. It proposes one
+official `LibreChat-AI/LibreChat` release tag for `dev`; it never pushes to `dev`, force-pushes,
+merges a PR, or deploys the application. No scheduled trigger is enabled.
+
+## Which release
+
+`tag` accepts `v<major>.<minor>.<patch>` and, only with `allow_prerelease`, `-rc<n>`. The tag must
+exist upstream and be part of upstream `main`. The tag name decides what a pre-release is: upstream
+marks its final releases as pre-releases on GitHub too, so that flag says nothing here.
 
 ## Maintainer prerequisites
 
-- The workflow must be reviewed into `dev`, then promoted by a separate reviewed PR to the
-  fork's default branch (`main`) before dispatch. GitHub requires manually dispatched workflows
-  to exist on the default branch; merging only the implementation PR into `dev` does not activate it.
-- The sync target is fixed to `dev`, created from the fork's existing `main` with maintainer
-  approval. Official `main` is the release source; official `dev` is not used. Promote tested
-  fork changes from `dev` to `main` through a separate reviewed PR, never through this workflow.
-  The workflow does not create a target branch or change repository settings.
-- To publish, GitHub must allow Actions to create pull requests. Initial API inspection returned
-  `can_approve_pull_request_reviews: false` (the combined create/approve setting).
-  A maintainer must decide whether to enable it; the workflow does not change that setting.
-  Dry runs need only read access. Publication uses the job-scoped `GITHUB_TOKEN`, not a PAT.
-- Check existing Vercel Git integrations and other deploy automation. Candidate branches must not
-  auto-deploy to production. This workflow does not call deploy hooks or attach deployment secrets.
+- The workflow must be on the fork's default branch (`main`) before it can be dispatched. Changes
+  land in `dev` first and reach `main` through a separate reviewed PR, never through this workflow.
+- Dry runs need no setup. Publishing needs a GitHub App, because `GITHUB_TOKEN` cannot push commits
+  that change workflow files and pull requests it opens do not start CI:
+  1. Create a GitHub App owned by the organization, with no webhook and these repository
+     permissions: **Contents**, **Pull requests** and **Workflows**, all read and write.
+  2. Install it on this repository only.
+  3. Add its App ID as the Actions variable `UPSTREAM_SYNC_APP_ID` and a private key as the Actions
+     secret `UPSTREAM_SYNC_APP_PRIVATE_KEY`.
+
+  Without them a publishing run stops at its first step and says so. The repository setting that
+  lets Actions create pull requests applies to `GITHUB_TOKEN` and can stay off.
+
+- Check deploy integrations. Candidate branches must not deploy to production.
 
 ## Run
 
-1. Dispatch **Review upstream sync** from the default branch and leave `publish` false. Read the summary and inspect the exact upstream SHA.
-2. Dispatch again with `publish` true only when ready to propose changes. Each run simulates
-   real Git merges. The publish job re-fetches both heads and fails if either changed since planning.
-3. Review the candidate PR: fork customizations are preserved by a merge commit. Divergence is
-   merged only into a candidate; conflicts and unrelated histories stop without remote changes.
-   Existing candidates are never overwritten; inspect the existing branch/PR instead of retrying
-   with a force push. If PR creation fails after a successful branch push, open a PR from that
-   candidate manually after resolving the permissions/policy issue.
-4. Review all incoming workflows, dependencies, config and migrations. Run required CI and a
-   non-production smoke deployment, then obtain a separate production approval. Nothing auto-merges.
+1. Dispatch **Review upstream sync** from the default branch with the tag and `publish` off. Read
+   the summary and check the release SHA.
+2. Dispatch again with `publish` on to propose it. The publish job fetches both sides again and
+   fails if `dev` or the tag moved since planning.
+3. Review the candidate PR, including workflows, dependencies, configuration and migrations. Run
+   required CI and a non-production smoke deployment, then get a separate production approval.
+4. Merge with a merge commit. A squash or rebase drops the upstream ancestry the next sync needs.
 
-GitHub suppresses most follow-up Actions events created by `GITHUB_TOKEN`; a bot-created PR may
-not automatically run normal PR CI. Do not treat absent checks as success. Use an approved manual
-CI path or have a maintainer establish an appropriately scoped GitHub App before relying on
-bot-triggered PR checks. The workflow only tests merge behavior, not the upstream application.
+Conflicts and unrelated histories stop without remote changes. Resolve a conflict by hand: branch
+from `dev`, run `git merge --no-ff <tag>`, prefer upstream's version unless the fork's change is
+still needed, and open a PR. An existing candidate branch is never overwritten; inspect it instead.
+If PR creation fails after the branch was pushed, open the PR from that branch by hand.
 
-The trusted workflow revision's script is loaded before merging; upstream application code,
-install scripts and Git hooks are not executed. Only publication receives write permissions.
+The trusted workflow revision's scripts are loaded before merging; upstream application code,
+install scripts and Git hooks are not executed. The App token is minted after the merge is prepared,
+is limited to this repository, and is the only write credential.
 
 ## Local verification
 
 ```sh
 node --test .github/scripts/upstream-sync.test.mjs
-shellcheck .github/scripts/upstream-sync.sh
+shellcheck .github/scripts/upstream-*.sh
 actionlint .github/workflows/upstream-sync.yml
 ```
 
 Tests use disposable real Git repositories and cover current/ahead, behind, diverged, conflicting,
-dirty, and unrelated histories. They neither access GitHub nor change remote refs.
+dirty, and unrelated histories, and final, candidate, missing and off-`main` tags. They neither
+access GitHub nor change remote refs.

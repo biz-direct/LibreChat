@@ -1,8 +1,18 @@
 name: Review upstream sync
 
+run-name: Upstream sync ${{ inputs.tag }} (${{ inputs.publish && 'publish' || 'dry run' }})
+
 on:
   workflow_dispatch:
     inputs:
+      tag:
+        description: 'Upstream release tag, for example v0.9.0 or v0.9.0-rc1'
+        type: string
+        required: true
+      allow_prerelease:
+        description: 'Accept a release candidate (-rcN) tag'
+        type: boolean
+        default: false
       publish:
         description: 'Create a candidate branch and review PR (never merge or deploy)'
         type: boolean
@@ -15,6 +25,12 @@ concurrency:
   group: upstream-sync-dev
   cancel-in-progress: false
 
+env:
+  TAG: ${{ inputs.tag }}
+  ALLOW_PRERELEASE: ${{ inputs.allow_prerelease }}
+  FORK_URL: https://github.com/biz-direct/LibreChat.git
+  UPSTREAM_URL: https://github.com/LibreChat-AI/LibreChat.git
+
 jobs:
   plan:
     if: github.repository == 'biz-direct/LibreChat' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
@@ -25,6 +41,16 @@ jobs:
       base: ${{ steps.merge.outputs.base }}
       upstream: ${{ steps.merge.outputs.upstream }}
     steps:
+      - name: Require the GitHub App before planning a publication
+        if: inputs.publish
+        env:
+          APP_ID: ${{ vars.UPSTREAM_SYNC_APP_ID }}
+          HAS_KEY: ${{ secrets.UPSTREAM_SYNC_APP_PRIVATE_KEY != '' }}
+        run: |
+          if [[ -z "$APP_ID" || "$HAS_KEY" != true ]]; then
+            echo '::error::Publishing needs a GitHub App: set the UPSTREAM_SYNC_APP_ID variable and the UPSTREAM_SYNC_APP_PRIVATE_KEY secret (see .github/UPSTREAM_SYNC.md). Dry runs need neither.'
+            exit 1
+          fi
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
@@ -32,32 +58,26 @@ jobs:
       - name: Simulate safe merges
         run: node --test .github/scripts/upstream-sync.test.mjs
       - name: Fetch public histories without credentials
-        env:
-          TARGET: dev
         run: |
           set -euo pipefail
-          [[ "$TARGET" == dev || "$TARGET" == main ]]
-          git fetch --no-tags https://github.com/biz-direct/LibreChat.git "refs/heads/$TARGET:refs/sync/base"
-          git fetch --no-tags https://github.com/LibreChat-AI/LibreChat.git refs/heads/main:refs/sync/upstream
+          git fetch --no-tags "$FORK_URL" refs/heads/dev:refs/sync/base
+          bash .github/scripts/upstream-release.sh "$TAG" "$ALLOW_PRERELEASE" "$UPSTREAM_URL"
       - name: Prepare merge without running upstream code
         id: merge
-        run: bash -c "$(git show "$GITHUB_SHA":.github/scripts/upstream-sync.sh)" -- refs/sync/base refs/sync/upstream >> "$GITHUB_OUTPUT"
+        run: bash -c "$(git show "$GITHUB_SHA":.github/scripts/upstream-sync.sh)" -- refs/sync/base refs/sync/upstream "$TAG" >> "$GITHUB_OUTPUT"
       - name: Report plan
         env:
           STATUS: ${{ steps.merge.outputs.status }}
           BASE: ${{ steps.merge.outputs.base }}
           UPSTREAM: ${{ steps.merge.outputs.upstream }}
         run: |
-          printf '## Upstream sync\nStatus: %s\n\nTarget SHA: %s\n\nUpstream main SHA: %s\n\nNo target branch is changed. Publication requires a separate opt-in; merging and deploying remain manual.\n' "$STATUS" "$BASE" "$UPSTREAM" >> "$GITHUB_STEP_SUMMARY"
+          printf '## Upstream sync\nRelease: %s\n\nStatus: %s\n\nTarget (dev) SHA: %s\n\nRelease SHA: %s\n\nNo target branch is changed. Publication requires a separate opt-in; merging and deploying remain manual.\n' "$TAG" "$STATUS" "$BASE" "$UPSTREAM" >> "$GITHUB_STEP_SUMMARY"
 
   publish:
     needs: plan
     if: inputs.publish && needs.plan.outputs.status == 'ready'
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    permissions:
-      contents: write
-      pull-requests: write
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -66,22 +86,30 @@ jobs:
       - name: Revalidate plan and prepare candidate
         id: merge
         env:
-          TARGET: dev
           BASE: ${{ needs.plan.outputs.base }}
           UPSTREAM: ${{ needs.plan.outputs.upstream }}
         run: |
           set -euo pipefail
-          [[ "$TARGET" == dev || "$TARGET" == main ]]
-          git fetch --no-tags https://github.com/biz-direct/LibreChat.git "refs/heads/$TARGET:refs/sync/base"
-          git fetch --no-tags https://github.com/LibreChat-AI/LibreChat.git refs/heads/main:refs/sync/upstream
+          git fetch --no-tags "$FORK_URL" refs/heads/dev:refs/sync/base
+          bash .github/scripts/upstream-release.sh "$TAG" "$ALLOW_PRERELEASE" "$UPSTREAM_URL"
           test "$(git rev-parse refs/sync/base)" = "$BASE"
-          test "$(git rev-parse refs/sync/upstream)" = "$UPSTREAM"
-          bash -c "$(git show "$GITHUB_SHA":.github/scripts/upstream-sync.sh)" -- refs/sync/base refs/sync/upstream >> "$GITHUB_OUTPUT"
+          test "$(git rev-parse 'refs/sync/upstream^{commit}')" = "$UPSTREAM"
+          bash -c "$(git show "$GITHUB_SHA":.github/scripts/upstream-sync.sh)" -- refs/sync/base refs/sync/upstream "$TAG" >> "$GITHUB_OUTPUT"
+      # Minted only after the merge is prepared, so no earlier step can see it. GITHUB_TOKEN cannot
+      # push commits that change workflow files, and its pull requests do not start CI.
+      - name: Mint a short-lived token for this repository only
+        id: app
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
+        with:
+          app-id: ${{ vars.UPSTREAM_SYNC_APP_ID }}
+          private-key: ${{ secrets.UPSTREAM_SYNC_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-workflows: write
       - name: Publish review branch and PR only
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ steps.app.outputs.token }}
           GH_REPO: biz-direct/LibreChat
-          TARGET: dev
           BRANCH: ${{ steps.merge.outputs.branch }}
           BASE: ${{ steps.merge.outputs.base }}
           UPSTREAM: ${{ steps.merge.outputs.upstream }}
@@ -94,5 +122,5 @@ jobs:
             exit 1
           fi
           git -c core.hooksPath=/dev/null push origin "HEAD:refs/heads/$BRANCH"
-          body="Merge official LibreChat-AI/LibreChat main ($UPSTREAM) into $TARGET ($BASE), preserving fork commits. Clean merge simulated in Actions; upstream application code has not been executed or tested. Review dependency, configuration, migration, security and workflow changes before merging. No automatic merge or deployment is requested. Run required CI and a non-production smoke preview before a separate production approval."
-          gh pr create --base "$TARGET" --head "$BRANCH" --title 'chore: review official LibreChat upstream sync' --body "$body" | tee -a "$GITHUB_STEP_SUMMARY"
+          body="Merge official LibreChat-AI/LibreChat release $TAG ($UPSTREAM) into dev ($BASE), preserving fork commits. Clean merge simulated in Actions; upstream application code has not been executed or tested. Review dependency, configuration, migration, security and workflow changes before merging. Merge with a merge commit, not a squash. No automatic merge or deployment is requested. Run required CI and a non-production smoke preview before a separate production approval."
+          gh pr create --base dev --head "$BRANCH" --title "chore: merge upstream LibreChat $TAG" --body "$body" | tee -a "$GITHUB_STEP_SUMMARY"
