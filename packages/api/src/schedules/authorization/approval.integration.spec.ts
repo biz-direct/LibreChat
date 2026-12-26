@@ -5,16 +5,16 @@ import { HumanMessage } from '@librechat/agents/langchain/messages';
 import { Run, Providers, HookRegistry, FakeChatModel } from '@librechat/agents';
 import type { TToolApprovalPolicy } from 'librechat-data-provider';
 import type { ToolApprovalDecisionMap } from '@librechat/agents';
-import type { ScheduleMCPExecution } from './execution';
+import type { RunGrantExecution } from '~/agents/authority/execution';
 import { createAgentToolApprovalSession, bindRunToolApprovalSession } from '~/agents/hitl/modes';
 import { buildHITLRunWiring, buildToolApprovalExecutionConfig } from '~/agents/hitl/runtime';
+import { executionFixture, readTool } from '~/agents/authority/execution.helper';
+import { collectApprovedToolCalls } from '~/agents/authority/execution';
 import { getToolApprovalTransportCallId } from '~/tools/approval';
 import { resolveToolApprovalPolicy } from '~/agents/hitl/policy';
-import { executionFixture, readTool } from './execution.helper';
 import { createToolExecuteHandler } from '~/agents/handlers';
-import { collectApprovedToolCalls } from './execution';
+import { createRunPolicy } from '~/agents/authority/run';
 import { createMCPStructuredTool } from '~/mcp/tools';
-import { createScheduledMCPRunPolicy } from './run';
 import { formatToolContent } from '~/mcp/parsers';
 
 /**
@@ -40,6 +40,14 @@ async function scenario(choice: Parameters<typeof executionFixture>[3] = { ask: 
   const saver = new MemorySaver();
   const dispatched: string[] = [];
   const refusals: unknown[] = [];
+  /** What had been dispatched each time the model was asked. */
+  const dispatchedPerModelCall: string[][] = [];
+  class RecordingModel extends FakeChatModel {
+    override _streamResponseChunks(...args: Parameters<FakeChatModel['_streamResponseChunks']>) {
+      dispatchedPerModelCall.push([...dispatched]);
+      return super._streamResponseChunks(...args);
+    }
+  }
 
   async function build({
     execution = fixture.execution,
@@ -47,7 +55,7 @@ async function scenario(choice: Parameters<typeof executionFixture>[3] = { ask: 
     scheduleHook = true,
     callId = 'call-1',
   }: {
-    execution?: ScheduleMCPExecution;
+    execution?: RunGrantExecution;
     endpoint?: TToolApprovalPolicy;
     /** False stands for a hook the SDK discarded: it timed out, so it said nothing. */
     scheduleHook?: boolean;
@@ -59,7 +67,7 @@ async function scenario(choice: Parameters<typeof executionFixture>[3] = { ask: 
           const { text } = schema.parse(input);
           try {
             await execution.bind('root', 'query').authorize({
-              user: fixture.user,
+              user: fixture.caller,
               serverName: 'warehouse',
               serverConfig: fixture.config,
               toolName: 'query',
@@ -94,7 +102,7 @@ async function scenario(choice: Parameters<typeof executionFixture>[3] = { ask: 
       [],
       [{ hook: session.hook }],
     );
-    const policy = createScheduledMCPRunPolicy(execution, [agent]);
+    const policy = createRunPolicy(execution, [agent]);
     // Also as `createRun` does: with no approval wiring the schedule hook gets its own registry.
     const hooks = wiring?.hooks ?? new HookRegistry();
     if (scheduleHook) hooks.register('PreToolUse', { hooks: [policy.hook, policy.receipt] });
@@ -134,9 +142,13 @@ async function scenario(choice: Parameters<typeof executionFixture>[3] = { ask: 
       hooks,
     });
     if (!run.Graph) throw new Error('The test run did not initialize its graph.');
-    run.Graph.overrideModel = new FakeChatModel({
+    run.Graph.overrideModel = new RecordingModel({
       responses: ['Done.'],
-      toolCalls: [{ name, args: { text: 'hello' }, id: callId, type: 'tool_call' }],
+      /** A resumed run answers from the restored result instead of asking for the call again. */
+      toolCalls:
+        execution === fixture.execution
+          ? [{ name, args: { text: 'hello' }, id: callId, type: 'tool_call' }]
+          : [],
     });
     if (wiring) bindRunToolApprovalSession(run, session);
     return run;
@@ -148,7 +160,7 @@ async function scenario(choice: Parameters<typeof executionFixture>[3] = { ask: 
       approvedToolCalls: collectApprovedToolCalls(decisions),
     }))!;
 
-  return { fixture, build, resumedExecution, dispatched, refusals };
+  return { fixture, build, resumedExecution, dispatched, dispatchedPerModelCall, refusals };
 }
 const start = { messages: [new HumanMessage('run')] };
 
@@ -173,6 +185,7 @@ it('runs the call once the owner approves it on resume', async () => {
   await resumed.resume(decisions, config);
   expect(resumed.getInterrupt()).toBeUndefined();
   expect(s.dispatched).toEqual(['hello']);
+  expect(s.dispatchedPerModelCall).toEqual([[], ['hello']]);
   expect(s.refusals).toEqual([]);
 });
 

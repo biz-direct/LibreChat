@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useId, useMemo, useContext, useRef, useState } from 'react';
-import { Maximize2, Minimize2 } from 'lucide-react';
+import { Maximize2, Minimize2 } from 'lucide';
 import { ContentTypes } from 'librechat-data-provider';
-import { Alert, Button, cn, useLocalize } from '@librechat/client';
+import { Alert, Button, MorphIcon, cn, useLocalize } from '@librechat/client';
 import type { SearchResultData, TMessageContentParts } from 'librechat-data-provider';
 import type { TranslationKeys } from '@librechat/client';
 import type { ReactNode, UIEvent } from 'react';
@@ -15,12 +15,14 @@ import {
   subagentStatusIcon,
   subagentStatusLabelKey,
 } from '../../react/subagents/status';
+import { renderMarkdown as defaultRenderMarkdown } from '../renderers';
 import { ToolContentQueryContext } from '../../react/parts/disclosure';
 import { TaskContentScopeContext } from '../../react/subagents/scope';
 import { useChatSurface } from '../../react/subagents/surface';
 import { useSubagentsHost } from '../../react/subagents/host';
 import MessageTimestamp from '../messages/MessageTimestamp';
 import ScrollToBottom from '../messages/ScrollToBottom';
+import { renderContentParts } from '../contentRenderer';
 import { useMessagePartsHost } from '../../react/host';
 import EmptyText from '../EmptyText';
 
@@ -383,7 +385,7 @@ export const getActivityContent = (activity: ChildActivity): TMessageContentPart
 
 function SubagentPrompt({ prompt }: { prompt: string }) {
   const localize = useLocalize();
-  const { renderMarkdown } = useMessagePartsHost();
+  const { renderMarkdown = defaultRenderMarkdown } = useMessagePartsHost();
   const [expanded, setExpanded] = useState(false);
   const headingId = useId();
   const contentId = useId();
@@ -406,7 +408,7 @@ function SubagentPrompt({ prompt }: { prompt: string }) {
           aria-label={toggleLabel}
           title={toggleLabel}
         >
-          {expanded ? <Minimize2 size={14} aria-hidden /> : <Maximize2 size={14} aria-hidden />}
+          <MorphIcon icon={expanded ? Minimize2 : Maximize2} size={14} />
           <span className="hidden sm:inline">{toggleLabel}</span>
         </Button>
       </div>
@@ -485,7 +487,7 @@ export function SubagentActivityContent({
   } else {
     body = (
       <ToolContentQueryContext.Provider value={toolContentQuery ?? null}>
-        {host.renderContentParts({
+        {(host.renderContentParts ?? renderContentParts)({
           content: parts,
           messageId: activity.messageId ?? activityId ?? 'subagent-activity-panel',
           conversationId,

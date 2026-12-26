@@ -1,6 +1,6 @@
 import React from 'react';
-import { RecoilRoot, useSetRecoilState } from 'recoil';
 import { useAtom, useAtomValue, useSetAtom } from 'jotai';
+import { RecoilRoot, useRecoilValue, useSetRecoilState } from 'recoil';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import {
@@ -13,11 +13,14 @@ import {
 } from '@librechat/chat/react';
 import type { TConversation, TStartupConfig } from 'librechat-data-provider';
 import type { SideChat } from '@librechat/chat/react';
+import type { PanelProps } from '~/components/Exhibit/Panel';
 import type { JotaiStore } from 'test/harness';
 import type { Artifact } from '~/common';
 import { prepareUndockedDocument } from '~/components/Artifacts/undockedWindow';
 import { undockedArtifacts } from '~/components/Artifacts/state';
 import { SubagentIndexHostProvider } from 'test/streamHost';
+import { exhibitAtom } from '~/components/Exhibit/state';
+import { sessionRailDocked } from './Session/state';
 import { ChatSurfaceHarness } from 'test/harness';
 import Presentation from './Presentation';
 import store from '~/store';
@@ -40,6 +43,10 @@ const mockOpenChildLabel = 'Open Child Activity';
 const mockSideChatLabel = 'Side chat loaded';
 const mockOpenSideChatLabel = 'Open Side Chat';
 const mockAskSideChatLabel = 'Ask for a side chat';
+const mockOpenExhibitLabel = 'Open Library Artifact';
+const mockVersionBeforeLabel = 'Show the version before';
+const mockCloseExhibitLabel = 'Close';
+const mockAskAgentLabel = 'Ask the agent';
 let mockSideChatProps: {
   chat: SideChat;
   onClose: () => void;
@@ -82,6 +89,26 @@ jest.mock('~/components/Artifacts/Artifacts', () => {
     default: () => <aside>{artifactPanelLabel}</aside>,
   };
 });
+
+jest.mock('~/components/Exhibit/Panel', () => ({
+  __esModule: true,
+  default: ({ title, version, onShow, onClose, onAsk }: PanelProps) => (
+    <aside aria-label={title}>
+      <span>{`Version ${version}`}</span>
+      <button type="button" onClick={() => onShow(Number(version) - 1, true)}>
+        {mockVersionBeforeLabel}
+      </button>
+      <button type="button" onClick={onClose}>
+        {mockCloseExhibitLabel}
+      </button>
+      {onAsk && (
+        <button type="button" onClick={() => onAsk('Fix it')}>
+          {mockAskAgentLabel}
+        </button>
+      )}
+    </aside>
+  ),
+}));
 
 jest.mock('@librechat/chat/components', () => {
   const { useParentSubagents } =
@@ -232,6 +259,18 @@ const OpenSideChat = () => {
   );
 };
 
+const OpenExhibit = () => {
+  const open = useSetAtom(exhibitAtom);
+  return (
+    <button
+      type="button"
+      onClick={() => open({ artifactId: 'artifact_a', version: 2, kind: 'html', title: 'Report' })}
+    >
+      {mockOpenExhibitLabel}
+    </button>
+  );
+};
+
 const SelectAgentConversation = () => {
   const setConversation = useSetRecoilState(store.conversationByIndex(0));
   return (
@@ -290,8 +329,9 @@ describe('Presentation Artifact loading', () => {
   });
 
   it('gives the session rail a column of its own, past the side panel', () => {
+    let atoms!: JotaiStore;
     renderPresentation(
-      <ChatSurfaceHarness>
+      <ChatSurfaceHarness seed={(store) => (atoms = store)}>
         <RecoilRoot>
           <Presentation>
             <div />
@@ -300,13 +340,19 @@ describe('Presentation Artifact loading', () => {
       </ChatSurfaceHarness>,
     );
 
-    const slot = screen.getByTestId('session-rail-slot');
+    /** No rail is docked, so there is no column and the side panel has the whole row. */
     const group = screen.getByTestId('side-panel-group');
-    expect(group.nextElementSibling).toBe(slot);
-    expect(group).not.toContainElement(slot);
-    /** Empty, the column takes no room: it is not a box until a rail is drawn in it. */
-    expect(slot).toHaveClass('contents');
+    expect(screen.queryByTestId('session-rail-slot')).toBeNull();
+    expect(screen.queryByRole('separator')).toBeNull();
+
+    act(() => atoms.set(sessionRailDocked, true));
+
+    const slot = screen.getByTestId('session-rail-slot');
     expect(slot).toBeEmptyDOMElement();
+    expect(group).not.toContainElement(slot);
+    expect(group.compareDocumentPosition(slot) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    /** Docking adds a column beside the side panel; it does not draw the side panel again. */
+    expect(screen.getByTestId('side-panel-group')).toBe(group);
   });
 
   it('loads the parent child index only for Agent conversations', () => {
@@ -645,6 +691,81 @@ describe('Presentation Artifact loading', () => {
     fireEvent.click(screen.getByRole('button', { name: mockOpenSideChatLabel }));
     expect(await screen.findByText(mockSideChatLabel)).toBeInTheDocument();
     expect(screen.queryByText(mockArtifactPanelLabel)).not.toBeInTheDocument();
+  });
+
+  describe('an artifact of the library', () => {
+    const others = [
+      [mockOpenArtifactLabel, mockArtifactPanelLabel],
+      [mockOpenChildLabel, mockChildPanelLabel],
+      [mockOpenSideChatLabel, mockSideChatLabel],
+    ];
+    let atoms: JotaiStore;
+    const mount = (extra?: React.ReactNode) =>
+      renderPresentation(
+        <ChatSurfaceHarness
+          seed={(created) => {
+            atoms = created;
+          }}
+        >
+          <RecoilRoot>
+            <Presentation>
+              <OpenExhibit />
+              <OpenArtifactPanel />
+              <OpenSubagentPanel />
+              <OpenSideChat />
+              <SelectAgentConversation />
+              {extra}
+            </Presentation>
+          </RecoilRoot>
+        </ChatSurfaceHarness>,
+      );
+    const press = (name: string) => fireEvent.click(screen.getByRole('button', { name }));
+    const panel = () => screen.findByRole('complementary', { name: 'Report' });
+
+    it.each(others)('shares the one place for a panel: %s', async (open, label) => {
+      mount();
+      press(open);
+      expect(await screen.findByText(label)).toBeInTheDocument();
+      press(mockOpenExhibitLabel);
+      expect(await panel()).toBeInTheDocument();
+      expect(screen.queryByText(label)).not.toBeInTheDocument();
+
+      press(open);
+      expect(await screen.findByText(label)).toBeInTheDocument();
+      expect(screen.queryByRole('complementary', { name: 'Report' })).not.toBeInTheDocument();
+    });
+
+    it('shows another version, stays over a change of conversation, and leaves with the chat', async () => {
+      const { unmount } = mount();
+      press(mockOpenExhibitLabel);
+      await panel();
+      press(mockVersionBeforeLabel);
+      expect(screen.getByText('Version 1')).toBeInTheDocument();
+      press(mockSelectAgentConversationLabel);
+      expect(screen.getByText('Version 1')).toBeInTheDocument();
+      unmount();
+      expect(atoms.get(exhibitAtom)).toBeNull();
+    });
+
+    it('puts a request to the agent into the composer, where a chat has one', async () => {
+      const Composer = () => <output>{useRecoilValue(store.activePromptByIndex(0))}</output>;
+      mount(<Composer />);
+      press(mockOpenExhibitLabel);
+      await panel();
+      expect(screen.queryByRole('button', { name: mockAskAgentLabel })).not.toBeInTheDocument();
+      press(mockSelectAgentConversationLabel);
+      press(mockAskAgentLabel);
+      expect(screen.getByText('Fix it')).toBeInTheDocument();
+      expect(await panel()).toBeInTheDocument();
+    });
+
+    it('closes', async () => {
+      mount();
+      press(mockOpenExhibitLabel);
+      await panel();
+      press(mockCloseExhibitLabel);
+      expect(screen.queryByRole('complementary', { name: 'Report' })).not.toBeInTheDocument();
+    });
   });
 
   describe('a side chat still being fetched', () => {

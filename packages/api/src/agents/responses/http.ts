@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { EModelEndpoint } from 'librechat-data-provider';
 import type { Request, RequestHandler, Response as HttpResponse } from 'express';
 import type { ResponseOwner } from '@librechat/data-schemas';
 import type { createBackgroundResponseService, BackgroundResponseResult } from './background';
@@ -7,6 +8,8 @@ import { validateResponseRequest, sendResponsesErrorResponse } from './service';
 import { createAgentRunEnvelope, AgentRunEnvelopeError } from '../envelope';
 import { getBackgroundResponseWorkerRecord } from './worker';
 import { responseTenantId } from './scope';
+
+type RequestedAgent = NonNullable<Parameters<typeof validateResponseRequest>[1]>['agent'];
 
 export interface BackgroundResponseHttpDependencies {
   /** Fail before any durable reservation; ordinary and worker execution do not use producer admission. */
@@ -61,7 +64,11 @@ export function createBackgroundResponseHttpHandlers(deps: BackgroundResponseHtt
           'server_error',
           'response_service_unavailable',
         );
-      const validation = validateResponseRequest(req.body);
+      const validation = validateResponseRequest(req.body, {
+        agent: (req as Request & { agent?: RequestedAgent }).agent,
+        toolSchemaLimits: (req as ServerRequest).config?.endpoints?.[EModelEndpoint.agents]
+          ?.responsesToolSchemaLimits,
+      });
       if (!validation.valid || !validation.request)
         return void sendResponsesErrorResponse(
           res,

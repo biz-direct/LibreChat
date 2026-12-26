@@ -11,20 +11,17 @@ const {
   getRunStepDurationMs,
   getRunStepCloseMetadata,
 } = require('librechat-data-provider');
-const {
-  GraphEvents,
-  GraphNodeKeys,
-  createContentAggregator,
-  summarizeEvent,
-} = require('@librechat/agents');
+const { GraphEvents, GraphNodeKeys, summarizeEvent } = require('@librechat/agents');
 const {
   sendEvent,
   getModelEndUsage,
+  buildModelEndUsageEvent,
   collectGoogleThoughtSignatures,
   computeUsageCostUSD,
   captureResponseAccountingUsage,
   GenerationJobManager,
   waitForGenerationSettled,
+  toAttachmentData,
   writeAttachmentEvent,
   createToolExecuteHandler,
   createOwnedToolEndHandler,
@@ -33,20 +30,29 @@ const {
   isCodeSessionToolName,
   isCodeArtifactToolOutput,
   getModelRefusalInfo,
+  recordModelTruncation,
   shouldSignalSandboxStart,
   getToolInputValidationDetails,
-  captureSubagentIdentity,
-  feedSubagentAggregator,
+  nameSubagentServers,
+  bufferSubagentUpdate,
   getAttachmentOwnership,
+  getProviderImage,
   getImageAttachmentContent,
+  enqueueMCPFileArtifacts,
+  createMCPStreamAttachmentEmitter,
+  createMCPResponsesAttachmentEmitter,
   collectToolCallIds,
   createToolTimingAdapter,
   stampCommandExecutor,
+  omitReasoningReplayFromDelta,
+  stampSkillId,
   writeGuarded,
+  getReplacer,
 } = require('@librechat/api');
 const { processFileCitations } = require('~/server/services/Files/Citations');
 const { processCodeOutput, runPreviewFinalize } = require('~/server/services/Files/Code/process');
 const { preflightCodeOutputBatch } = require('~/server/services/Files/Code/preflight');
+const { getRetentionExpiry } = require('~/server/services/Files/retention');
 const { saveBase64Image } = require('~/server/services/Files/process');
 
 function isHostFileAuthoringArtifact(artifact) {
@@ -100,14 +106,22 @@ class ModelEndHandler {
    *   Provider replay metadata accumulated across model calls and saved with the assistant row.
    * @param {(data: Record<string, unknown>) => Promise<void> | void} [emitUsage] Optional
    *   callback to stream per-call token usage to the client.
+   * @param {import('@librechat/api').OutputTruncationSink | null} [truncationSink] Whether the
+   *   latest answer call hit its output limit; the client settles it after the run.
    */
-  constructor(collectedUsage, collectedThoughtSignatures = null, emitUsage = null) {
+  constructor(
+    collectedUsage,
+    collectedThoughtSignatures = null,
+    emitUsage = null,
+    truncationSink = null,
+  ) {
     if (!Array.isArray(collectedUsage)) {
       throw new Error('collectedUsage must be an array');
     }
     this.collectedUsage = collectedUsage;
     this.collectedThoughtSignatures = collectedThoughtSignatures;
     this.emitUsage = emitUsage;
+    this.truncationSink = truncationSink;
   }
 
   finalize(errorMessage) {
@@ -147,6 +161,7 @@ class ModelEndHandler {
           conversationId: metadata.thread_id,
         });
       }
+      recordModelTruncation(this.truncationSink, data?.output, metadata);
 
       collectGoogleThoughtSignatures(this.collectedThoughtSignatures, data?.output);
       const usage = getModelEndUsage(data?.output);
@@ -169,41 +184,15 @@ class ModelEndHandler {
       this.collectedUsage.push(taggedUsage);
 
       if (this.emitUsage) {
-        /** Normalize Anthropic/Bedrock top-level and OpenAI GPT-5.6
-         *  `cache_write_tokens` cache fields into details so the emitted/persisted
-         *  usage cost matches what billing charges (getCacheCreationTokens). */
-        const cache_creation =
-          taggedUsage.input_token_details?.cache_creation ??
-          taggedUsage.input_token_details?.cache_write_tokens ??
-          taggedUsage.cache_creation_input_tokens ??
-          taggedUsage.cache_write_tokens;
-        const cache_read =
-          taggedUsage.input_token_details?.cache_read ?? taggedUsage.cache_read_input_tokens;
         try {
-          await this.emitUsage({
-            input_tokens: taggedUsage.input_tokens,
-            output_tokens: taggedUsage.output_tokens,
-            total_tokens: taggedUsage.total_tokens,
-            input_token_details:
-              cache_creation != null || cache_read != null
-                ? {
-                    cache_creation,
-                    cache_creation_1h: taggedUsage.input_token_details?.cache_creation_1h,
-                    cache_creation_12h: taggedUsage.input_token_details?.cache_creation_12h,
-                    cache_read,
-                  }
-                : undefined,
-            model: taggedUsage.model,
-            provider: taggedUsage.provider,
-            usage_type: taggedUsage.usage_type,
-            /** Producing agent for per-endpoint pricing; consumed by the emit
-             *  cost resolver and not included in the emitted/persisted payload. */
-            agentId: taggedUsage.agentId,
-            runId: metadata?.run_id,
-            /** Per-run sequence so identical payloads from distinct calls
-             *  stay distinguishable during resume dedupe */
-            seq: this.collectedUsage.length,
-          });
+          await this.emitUsage(
+            buildModelEndUsageEvent({
+              usage: taggedUsage,
+              output: data?.output,
+              runId: metadata?.run_id,
+              seq: this.collectedUsage.length,
+            }),
+          );
         } catch (err) {
           /** Best-effort telemetry: a failed emit (closed SSE, Redis publish
            *  error) must not abort the handler */
@@ -306,6 +295,8 @@ async function maybeEmitSandboxStarting(emitForJob, data, metadata) {
  *   which usage events and which content parts came after it.
  * @param {Array<TTokenUsageEvent>} [options.usageEmitSink] - Array collecting each emitted
  *   `on_token_usage` payload (incl. cost) so the response's usage rollup can be persisted.
+ * @param {import('@librechat/api').OutputTruncationSink} [options.truncationSink] - Whether the
+ *   latest answer call hit its output limit, settled into the response by the client.
  * @param {(toolName: string, agentId?: string) => string | undefined} [options.resolveMcpServerName]
  * @returns {Record<string, t.EventHandler>} The default handlers.
  * @throws {Error} If the request is not found.
@@ -327,6 +318,7 @@ function getDefaultHandlers({
   usageCost = null,
   contextUsageSink = null,
   usageEmitSink = null,
+  truncationSink = null,
   eventChildActivity = null,
   resolveMcpServerName = null,
   toolTimingReplayEvents = [],
@@ -413,7 +405,7 @@ function getDefaultHandlers({
          *  the streamed/persisted cost matches the per-agent balance transaction;
          *  `agentId` is resolved here, not forwarded to the client or rollup. */
         const endpointTokenConfig = usageCost.resolveEndpointTokenConfig
-          ? usageCost.resolveEndpointTokenConfig({ agentId })
+          ? usageCost.resolveEndpointTokenConfig({ agentId, usage_type: data.usage_type })
           : usageCost.endpointTokenConfig;
         payload = {
           ...data,
@@ -440,6 +432,7 @@ function getDefaultHandlers({
       collectedUsage,
       collectedThoughtSignatures,
       emitTokenUsage,
+      truncationSink,
     ),
     [GraphEvents.TOOL_END]: createOwnedToolEndHandler(toolEndCallback, logger),
     [GraphEvents.ON_RUN_STEP]: {
@@ -594,6 +587,7 @@ function getDefaultHandlers({
           }
         }
         stampCommandExecutor(toolExecuteOptions?.attachedCommandStepIds, data?.result, toolCall);
+        stampSkillId(toolExecuteOptions?.skillCalls, data?.result, contentParts, runStep?.index);
         if (data?.result != null) {
           await emitForJob({ event, data });
         } else if (checkIfLastAgent(metadata?.last_agent_id, metadata?.langgraph_node)) {
@@ -602,6 +596,16 @@ function getDefaultHandlers({
           await emitForJob({ event, data });
         }
       },
+    },
+    [GraphEvents.ON_PROVIDER_OUTPUT_ITEMS]: {
+      /**
+       * Registry-only: the provider output items of a finished tool round (OpenAI Responses
+       * ids, status, reasoning). Stored on the tool call parts so the next turn replays the
+       * round as it was sent; they carry encrypted reasoning and are never forwarded.
+       * @param {string} event - The event name.
+       * @param {import('@librechat/agents').ProviderOutputItemsEvent} data - The event data.
+       */
+      handle: (event, data) => aggregateContent({ event, data }),
     },
     [GraphEvents.ON_MESSAGE_DELTA]: {
       /**
@@ -628,10 +632,11 @@ function getDefaultHandlers({
        */
       handle: async (event, data, metadata) => {
         aggregateContent({ event, data });
+        const forwarded = omitReasoningReplayFromDelta(data);
         if (checkIfLastAgent(metadata?.last_agent_id, metadata?.langgraph_node)) {
-          await emitForJob({ event, data });
+          await emitForJob({ event, data: forwarded });
         } else if (!metadata?.hide_sequential_outputs) {
-          await emitForJob({ event, data });
+          await emitForJob({ event, data: forwarded });
         }
       },
     },
@@ -671,35 +676,14 @@ function getDefaultHandlers({
        * consistent "don't record" rule for subagent traces.
        */
       if (!visible) return;
-      const memberAgentId =
-        typeof data?.memberAgentId === 'string' && data.memberAgentId.trim() !== ''
-          ? data.memberAgentId
-          : data?.subagentAgentId;
-      for (const toolCall of data?.data?.stepDetails?.tool_calls ?? []) {
-        const toolName = toolCall?.name ?? toolCall?.function?.name;
-        if (toolCall?.name == null && typeof toolName === 'string') {
-          toolCall.name = toolName;
-        }
-        const serverName = resolveMcpServerName?.(toolName, memberAgentId);
-        if (serverName) {
-          toolCall.mcpServerName = serverName;
-        }
-      }
-      if (subagentAggregatorsByToolCallId && data?.parentToolCallId) {
-        const key = data.parentToolCallId;
-        let aggregator = subagentAggregatorsByToolCallId.get(key);
-        if (!aggregator) {
-          aggregator = createContentAggregator();
-          subagentAggregatorsByToolCallId.set(key, aggregator);
-        }
-        try {
-          captureSubagentIdentity(aggregator, data);
-          feedSubagentAggregator(aggregator, data, toolTiming.child);
-        } catch (err) {
-          logger.warn(
-            `[ON_SUBAGENT_UPDATE] Failed to aggregate phase "${data?.phase}" for tool_call ${key}: ${err?.message ?? err}`,
-          );
-        }
+      nameSubagentServers(data, resolveMcpServerName);
+      if (subagentAggregatorsByToolCallId) {
+        bufferSubagentUpdate(
+          subagentAggregatorsByToolCallId,
+          data,
+          toolTiming.child,
+          toolExecuteOptions,
+        );
       }
       await emitForJob({ event, data });
     },
@@ -821,7 +805,10 @@ function writeAttachment(res, streamId, attachment, expectedCreatedAt) {
       { expectedCreatedAt },
     );
   } else {
-    writeGuarded(res, `event: attachment\ndata: ${JSON.stringify(attachment)}\n\n`);
+    writeGuarded(
+      res,
+      `event: attachment\ndata: ${JSON.stringify(attachment, getReplacer(res))}\n\n`,
+    );
   }
 }
 
@@ -883,9 +870,17 @@ function writeAttachmentUpdate(res, streamId, attachment, expectedCreatedAt) {
  * @param {Promise<MongoFile | { filename: string; filepath: string; expires: number;} | null>[]} params.artifactPromises
  * @param {string | null} [params.streamId] - The stream ID for resumable mode, or null for standard mode.
  * @param {number} [params.jobCreatedAt] - The generation epoch that owns emitted attachments.
+ * @param {ReturnType<import('@librechat/api').createGeneratedFileQueue>} [params.queueGeneratedFile] - Hands each generated image to the code queue of the agent that produced it.
  * @returns {ToolEndCallback} The tool end callback.
  */
-function createToolEndCallback({ req, res, artifactPromises, streamId = null, jobCreatedAt }) {
+function createToolEndCallback({
+  req,
+  res,
+  artifactPromises,
+  streamId = null,
+  jobCreatedAt,
+  queueGeneratedFile,
+}) {
   /**
    * @type {ToolEndCallback}
    */
@@ -994,6 +989,22 @@ function createToolEndCallback({ req, res, artifactPromises, streamId = null, jo
       );
     }
 
+    enqueueMCPFileArtifacts({
+      artifact: output.artifact,
+      metadata,
+      toolCallId: output.tool_call_id,
+      getOwnership: () => getAttachmentOwnership(metadata),
+      artifactPromises,
+      queueGeneratedFile,
+      emit: createMCPStreamAttachmentEmitter({
+        res,
+        streamId,
+        jobCreatedAt,
+        isStreamWritable,
+        writeAttachment,
+      }),
+    });
+
     if (output.artifact.content) {
       /** @type {FormattedContent[]} */
       const content = getImageAttachmentContent(output.artifact);
@@ -1010,13 +1021,17 @@ function createToolEndCallback({ req, res, artifactPromises, streamId = null, jo
           (async () => {
             const filename = `${output.name}_img_${nanoid()}`;
             const file_id = output.artifact.file_ids?.[i];
-            const file = await saveBase64Image(url, {
+            const saving = saveBase64Image(url, {
               req,
               file_id,
               filename,
               endpoint: metadata.provider,
               context: FileContext.image_generation,
+              toolName: output.name,
+              provider: getProviderImage(output.artifact),
             });
+            queueGeneratedFile?.(saving, metadata);
+            const file = await saving;
             const fileMetadata = Object.assign(file, {
               messageId: metadata.run_id,
               toolCallId: output.tool_call_id,
@@ -1058,6 +1073,7 @@ function createToolEndCallback({ req, res, artifactPromises, streamId = null, jo
       processEntry: async ({ file, sessionId, preparedBuffer, downloadFallback }) => {
         const result = await processCodeOutput({
           req,
+          getExpiry: () => getRetentionExpiry(req),
           id: file.id,
           name: file.name,
           messageId: metadata.run_id,
@@ -1221,6 +1237,7 @@ function createPtcProgressEmitter({ res, streamId = null, jobCreatedAt }) {
 function createBackgroundCodeResultHandler({ req, updateToolCallResult, jobCreatedAt, streamId }) {
   return createCodeHarvestHandler({
     req,
+    getExpiry: () => getRetentionExpiry(req),
     updateToolCallResult,
     preflightCodeOutputBatch,
     processCodeOutput,
@@ -1256,9 +1273,16 @@ function writeResponsesAttachment(res, tracker, attachment, metadata) {
  * @param {ServerResponse} params.res
  * @param {Object} params.tracker - Response tracker with sequence number
  * @param {Promise<MongoFile | { filename: string; filepath: string; expires: number;} | null>[]} params.artifactPromises
+ * @param {ReturnType<import('@librechat/api').createGeneratedFileQueue>} [params.queueGeneratedFile] - Hands each generated image to the code queue of the agent that produced it.
  * @returns {ToolEndCallback} The tool end callback.
  */
-function createResponsesToolEndCallback({ req, res, tracker, artifactPromises }) {
+function createResponsesToolEndCallback({
+  req,
+  res,
+  tracker,
+  artifactPromises,
+  queueGeneratedFile,
+}) {
   /**
    * @type {ToolEndCallback}
    */
@@ -1360,6 +1384,24 @@ function createResponsesToolEndCallback({ req, res, tracker, artifactPromises })
       );
     }
 
+    enqueueMCPFileArtifacts({
+      artifact: output.artifact,
+      metadata,
+      toolCallId: output.tool_call_id,
+      getOwnership: () => getAttachmentOwnership(metadata),
+      artifactPromises,
+      queueGeneratedFile,
+      emit: createMCPResponsesAttachmentEmitter({
+        res,
+        tracker,
+        metadata,
+        toolCallId: output.tool_call_id,
+        isStreamWritable,
+        buildResponsesAttachment: toAttachmentData,
+        writeResponsesAttachment,
+      }),
+    });
+
     if (output.artifact.content) {
       /** @type {FormattedContent[]} */
       const content = getImageAttachmentContent(output.artifact);
@@ -1376,13 +1418,17 @@ function createResponsesToolEndCallback({ req, res, tracker, artifactPromises })
           (async () => {
             const filename = `${output.name}_img_${nanoid()}`;
             const file_id = output.artifact.file_ids?.[i];
-            const file = await saveBase64Image(url, {
+            const saving = saveBase64Image(url, {
               req,
               file_id,
               filename,
               endpoint: metadata.provider,
               context: FileContext.image_generation,
+              toolName: output.name,
+              provider: getProviderImage(output.artifact),
             });
+            queueGeneratedFile?.(saving, metadata);
+            const file = await saving;
             const fileMetadata = Object.assign(file, {
               toolCallId: output.tool_call_id,
             });
@@ -1393,15 +1439,7 @@ function createResponsesToolEndCallback({ req, res, tracker, artifactPromises })
 
             // For Responses API, emit attachment during streaming
             if (res.headersSent && !res.writableEnded) {
-              const attachment = {
-                file_id: fileMetadata.file_id,
-                filename: fileMetadata.filename,
-                type: fileMetadata.type,
-                url: fileMetadata.filepath,
-                width: fileMetadata.width,
-                height: fileMetadata.height,
-                tool_call_id: output.tool_call_id,
-              };
+              const attachment = toAttachmentData(fileMetadata, output.tool_call_id);
               writeResponsesAttachment(res, tracker, attachment, metadata);
             }
 
@@ -1432,6 +1470,7 @@ function createResponsesToolEndCallback({ req, res, tracker, artifactPromises })
       processEntry: async ({ file, sessionId, preparedBuffer, downloadFallback }) => {
         const result = await processCodeOutput({
           req,
+          getExpiry: () => getRetentionExpiry(req),
           id: file.id,
           name: file.name,
           messageId: metadata.run_id,
@@ -1461,7 +1500,7 @@ function createResponsesToolEndCallback({ req, res, tracker, artifactPromises })
           writeResponsesAttachment(
             res,
             tracker,
-            buildResponsesAttachment(fileMetadata, toolCallId),
+            toAttachmentData(fileMetadata, toolCallId),
             metadata,
           );
         }
@@ -1482,7 +1521,7 @@ function createResponsesToolEndCallback({ req, res, tracker, artifactPromises })
             writeResponsesAttachment(
               res,
               tracker,
-              buildResponsesAttachment(
+              toAttachmentData(
                 fileMetadata.workspaceChange
                   ? { ...updated, workspaceChange: fileMetadata.workspaceChange }
                   : updated,
@@ -1496,29 +1535,6 @@ function createResponsesToolEndCallback({ req, res, tracker, artifactPromises })
         return fileMetadata;
       },
     });
-  };
-}
-
-/**
- * Project a file metadata record into the Open Responses attachment
- * shape. Mirrors the legacy inline projection but adds `status` and
- * `previewError` so deferred preview updates carry the lifecycle
- * signal the client uses to upsert by `file_id`.
- */
-function buildResponsesAttachment(fileMetadata, toolCallId) {
-  return {
-    file_id: fileMetadata.file_id,
-    filename: fileMetadata.filename,
-    type: fileMetadata.type,
-    url: fileMetadata.filepath,
-    width: fileMetadata.width,
-    height: fileMetadata.height,
-    tool_call_id: toolCallId,
-    text: fileMetadata.text ?? null,
-    textFormat: fileMetadata.textFormat ?? null,
-    status: fileMetadata.status,
-    previewError: fileMetadata.previewError,
-    workspaceChange: fileMetadata.workspaceChange,
   };
 }
 
