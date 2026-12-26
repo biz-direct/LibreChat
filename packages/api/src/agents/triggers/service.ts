@@ -1,4 +1,7 @@
-import { AGENT_BACKGROUND_COMPLETION_RECEIPT_BATCHING_DEFAULT } from 'librechat-data-provider';
+import {
+  AGENT_BACKGROUND_COMPLETION_RECEIPT_BATCHING_DEFAULT,
+  AGENT_COMPLETION_SETTLE_MS_DEFAULT,
+} from 'librechat-data-provider';
 import {
   AGENT_TRIGGER_WORKER_CAPABILITY_BACKGROUND_COMPLETION_RECEIPT_V2,
   AGENT_TRIGGER_WORKER_CAPABILITY_BACKGROUND_COMPLETION_BATCH_V3,
@@ -7,6 +10,13 @@ import {
   AGENT_TRIGGER_WORKER_CAPABILITY_QUEUED_TURN_V1,
   AGENT_TRIGGER_WORKER_CAPABILITY_QUEUED_TURN_V2,
   AGENT_TRIGGER_WORKER_CAPABILITY_QUEUED_TURN_V3,
+  AGENT_TRIGGER_WORKER_CAPABILITY_QUEUED_TURN_V4,
+  AGENT_TRIGGER_WORKER_CAPABILITY_SESSION_RUN_BUDGET_V1,
+  AGENT_TRIGGER_WORKER_CAPABILITY_SESSION_MESSAGE_V1,
+  AGENT_TRIGGER_WORKER_CAPABILITY_SESSION_START_V1,
+  AGENT_TRIGGER_WORKER_CAPABILITY_SUBSCRIPTION_MANUAL_V1,
+  AGENT_TRIGGER_WORKER_CAPABILITY_SUBSCRIPTION_MANUAL_V2,
+  AGENT_TRIGGER_WORKER_CAPABILITY_FIXED_SCHEDULE_V1,
   logger,
   runAsSystem,
 } from '@librechat/data-schemas';
@@ -28,20 +38,43 @@ import type {
   AgentTriggerExecutionResult,
 } from './host';
 import type { AgentTriggerEnqueueOptions, PreparedAgentTriggerDelivery } from './delivery';
+import type { KeyAuthority } from '../responses/authority';
 import type { AgentTriggerEnvelope } from './envelope';
 import type { BoundAddress } from '../../app/origin';
-import { AgentTriggerDeliveryDeferredError, createAgentTriggerDeliveryEngine } from './engine';
+import {
+  SETTLE_RETRY_CAP_MS,
+  createAgentTriggerDeliveryEngine,
+  AgentTriggerDeliveryDeferredError,
+} from './engine';
+import { generateAgentTriggerToken, generateFixedScheduleToken } from '../../crypto/jwt';
+import { AgentTriggerExecutionError, createAgentTriggerExecutionHost } from './host';
 import { BACKGROUND_TOOL_COMPLETION_SOURCE } from '../backgroundCompletionWakeup';
 import { isShutdownInProgress, registerShutdownTask } from '../../app/shutdown';
+import { createIdleRecoveryLoop, resolveIdleCeilingMs } from '../recovery';
 import { SUBAGENT_COMPLETION_SOURCE } from '../subagentCompletionWakeup';
-import { generateAgentTriggerToken } from '../../crypto/jwt';
-import { AGENT_QUEUED_TURN_SOURCE } from '../queuedTurns';
+import { withDetachedTelemetry } from '~/protection/detached';
+import { SUBSCRIPTION_SOURCE } from '../authority/context';
+import { AGENT_QUEUED_TURN_SOURCE } from '../chat/origin';
 import { prepareAgentTriggerDelivery } from './delivery';
 import { selfOriginFromAddress } from '../../app/origin';
-import { createAgentTriggerExecutionHost } from './host';
 import { parseAgentTriggerEnvelope } from './envelope';
-import { createIdleRecoveryLoop } from '../recovery';
+import { getSafeErrorMetadata } from '~/utils/errors';
 import { WAITING_RETRY_CAP_MS } from './backoff';
+
+/**
+ * How long an event that cannot be put on record holds up what is queued behind it. After that it
+ * is dead without a row, and an admin may requeue it.
+ */
+const RECORD_FOR_MS = SETTLE_RETRY_CAP_MS;
+
+/**
+ * Whether an event was refused for good and had no run. One that only ran out of attempts, as in
+ * an outage, may still start later, and one whose outcome is not known may have started: both
+ * are left for a requeue, which a row would bar.
+ */
+function refusedForGood({ certainty, retryable }: AgentTriggerDeliveryFailure): boolean {
+  return certainty === 'definite' && !retryable;
+}
 
 /** Internal sources whose deliveries wait on a result or on their parent generation. */
 const COMPLETION_WAKEUP_SOURCES = [BACKGROUND_TOOL_COMPLETION_SOURCE, SUBAGENT_COMPLETION_SOURCE];
@@ -57,9 +90,14 @@ const DEFAULT_PURGE_RECOVERY_LIMIT = 25;
 
 export interface AgentTriggerServiceOptions {
   completionResultBatchSize?: number;
+  completionSettleMs?: number;
   completionReceiptBatching?: boolean;
   address?: BoundAddress | string | null;
   deadLetterRetentionDays?: number;
+  /** The deployment-wide `eventDriven.idlePolling.maxIntervalMs`, when configured. It replaces the
+   *  delivery claim and maintenance caps below, and `queuedTurnMaxIntervalMs` where the host
+   *  starts the queued-turn loop. */
+  idleCeilingMs?: number;
   idlePolling?: {
     queuedTurnMaxIntervalMs?: number;
     maintenanceMaxIntervalMs?: number;
@@ -76,6 +114,11 @@ export type AgentTriggerCompletionExpedite =
 export interface AgentTriggerSourceDispatcher {
   workerCapability: string;
   dispatch: AgentTriggerExecutionHost['dispatch'];
+  /** Ends what the delivery was for before the queue gives it up. Must be repeatable. */
+  settleBeforeDeadLetter?: (
+    envelope: AgentTriggerEnvelope,
+    failure: AgentTriggerDeliveryFailure,
+  ) => Promise<void>;
   /** Bounded source publication recovery. The canonical queue owns scheduling. */
   recoverPending?: (limit: number, activity: { found: boolean }) => Promise<number>;
 }
@@ -83,11 +126,14 @@ export interface AgentTriggerSourceDispatcher {
 export interface AgentTriggerServiceDeps {
   /** Protocol-owned execution handlers reuse this queue without going through chat ingress. */
   sourceDispatchers?: ReadonlyMap<string, AgentTriggerSourceDispatcher>;
+  /** Records an accepted manual subscription delivery before execution. */
+  recordManualActivity?: (envelope: AgentTriggerEnvelope) => Promise<void>;
   /** Source-owned live authority recheck immediately before queued dispatch. */
   authorizeSource?: (envelope: AgentTriggerEnvelope) => Promise<void>;
   fetch?: AgentTriggerExecutionHostDeps['fetch'];
   getTimezone?: AgentTriggerExecutionHostDeps['getTimezone'];
   prepareContinue?: AgentTriggerExecutionHostDeps['prepareContinue'];
+  skipForBalance?: AgentTriggerExecutionHostDeps['skipForBalance'];
   mintToken?: AgentTriggerExecutionHostDeps['mintToken'];
   timeoutMs?: number;
   methods?: AgentTriggerDeliveryPersistence;
@@ -100,6 +146,14 @@ export interface AgentTriggerServiceDeps {
   reclaimCheckpointDeletions?: (limit: number, activity?: { found: boolean }) => Promise<number>;
   supportsDetachedActionCompletion?: () => boolean;
   settleSourceBeforeDeadLetter?: AgentTriggerDeliveryEngineDeps['settleSourceBeforeDeadLetter'];
+  /** Puts an event on record that will never get a run. Repeatable; a failure is tried again. */
+  settleGivenUp?: (envelope: unknown, failure: AgentTriggerDeliveryFailure) => Promise<void>;
+  /** Whether an API key still holds. An event is checked against its key when its run starts. */
+  authorizeKey?: (
+    owner: { userId: string; tenantId?: string },
+    agentId: string,
+    keyId: string,
+  ) => Promise<KeyAuthority>;
   /** Subscribes to generations reaching a terminal state; returns an unsubscribe. */
   subscribeGenerationSettled?: (
     listener: (event: AgentTriggerGenerationSettledEvent) => void,
@@ -172,6 +226,11 @@ export interface AgentTriggerDeliveryPersistence {
   enqueueAgentTriggerDelivery: (
     input: PreparedAgentTriggerDelivery,
   ) => Promise<{ delivery: AgentTriggerStoredRecord; replayed: boolean }>;
+  joinAgentTriggerBatch?: (
+    input: PreparedAgentTriggerDelivery,
+  ) => Promise<
+    { joined: true; delivery: AgentTriggerStoredRecord; replayed: boolean } | { joined: false }
+  >;
   claimNextAgentTriggerDelivery: (
     input: Parameters<AgentTriggerDeliveryStore['claimNext']>[0] & {
       workerCapabilities?: string[];
@@ -202,6 +261,7 @@ export interface AgentTriggerDeliveryPersistence {
   requeueAgentTriggerDelivery: (
     id: string,
     availableAt: Date,
+    scope?: { tenantId: string | undefined; except?: readonly string[] },
   ) => Promise<AgentTriggerStoredRecord | null>;
   countActiveAgentTriggerDeliveriesByUser: (userId: string, now: Date) => Promise<number>;
   recoverAgentTriggerLanePublications: (
@@ -234,6 +294,8 @@ export interface AgentTriggerDeliveryPersistence {
 export interface AgentTriggerService {
   /** Canonical producer admission capability, including shutdown and durable queue readiness. */
   isReady: () => boolean;
+  /** Set the dispatch origin without starting a queue consumer or maintenance. */
+  bindDispatch: (address: AgentTriggerServiceOptions['address']) => void;
   initialize: (options?: AgentTriggerServiceOptions) => Promise<void>;
   stop: () => Promise<void>;
   dispatch: (
@@ -244,6 +306,14 @@ export interface AgentTriggerService {
     envelope: unknown,
     options?: AgentTriggerEnqueueOptions,
   ) => Promise<AgentTriggerDeliveryReceipt>;
+  /**
+   * Puts a windowed delivery into the open batch at the tail of its lane, or nowhere: a
+   * delivery that finds no batch it may join is not queued, and `joined: false` says so.
+   */
+  join: (
+    envelope: unknown,
+    options: AgentTriggerEnqueueOptions,
+  ) => Promise<{ joined: false } | { joined: true; replayed: boolean; deliveryKey: string }>;
   getDelivery: (deliveryKey: string) => Promise<AgentTriggerStoredRecord | null>;
   getDeliveryStatus: (
     deliveryKey: string,
@@ -252,7 +322,12 @@ export interface AgentTriggerService {
     tenantId?: string,
   ) => Promise<AgentTriggerDeliveryStatusRecord | null>;
   getDeadLetters: (limit?: number) => Promise<AgentTriggerStoredRecord[]>;
-  requeue: (id: string, availableAt?: Date) => Promise<AgentTriggerStoredRecord | null>;
+  /** With a `scope`, only a dead delivery of that tenant partition is revived, and none from a source in `except`. */
+  requeue: (
+    id: string,
+    availableAt?: Date,
+    scope?: { tenantId: string | undefined; except?: readonly string[] },
+  ) => Promise<AgentTriggerStoredRecord | null>;
   retire: (
     deliveryKey: string,
     sourceId: string,
@@ -276,6 +351,7 @@ export interface AgentTriggerService {
   getBackgroundCompletionReceiptBatching: () => boolean;
   /** Longest a waiting completion delivery re-checks readiness. */
   getCompletionWaitMaxIntervalMs: () => number;
+  getCompletionSettleMs: () => number;
   /** Best effort: moves waiting completion deliveries forward after what they wait on changed. */
   expediteCompletionWakeups: (input: AgentTriggerCompletionExpedite) => void;
   releaseBackgroundToolResultClaims: AgentTriggerDeliveryMethods['releaseAgentBackgroundToolResultClaims'];
@@ -316,12 +392,18 @@ function createDeliveryStore(
         ...input,
         workerCapabilities: [
           ...sourceCapabilities,
+          AGENT_TRIGGER_WORKER_CAPABILITY_FIXED_SCHEDULE_V1,
+          AGENT_TRIGGER_WORKER_CAPABILITY_SUBSCRIPTION_MANUAL_V1,
           AGENT_TRIGGER_WORKER_CAPABILITY_BACKGROUND_COMPLETION_RECEIPT_V2,
           AGENT_TRIGGER_WORKER_CAPABILITY_BACKGROUND_COMPLETION_BATCH_V3,
           AGENT_TRIGGER_WORKER_CAPABILITY_BACKGROUND_COMPLETION_V1,
           AGENT_TRIGGER_WORKER_CAPABILITY_QUEUED_TURN_V1,
           AGENT_TRIGGER_WORKER_CAPABILITY_QUEUED_TURN_V2,
           AGENT_TRIGGER_WORKER_CAPABILITY_QUEUED_TURN_V3,
+          AGENT_TRIGGER_WORKER_CAPABILITY_QUEUED_TURN_V4,
+          AGENT_TRIGGER_WORKER_CAPABILITY_SESSION_RUN_BUDGET_V1,
+          AGENT_TRIGGER_WORKER_CAPABILITY_SESSION_MESSAGE_V1,
+          AGENT_TRIGGER_WORKER_CAPABILITY_SESSION_START_V1,
           ...(supportsDetachedActionCompletion()
             ? [AGENT_TRIGGER_WORKER_CAPABILITY_DETACHED_ACTION_V1]
             : []),
@@ -346,13 +428,14 @@ function createDeliveryStore(
   };
 }
 
-function publicReceiptStatus(
+/** A stored delivery status as callers read it: the queue's internal states are not theirs. */
+export function publicReceiptStatus(
   status: AgentTriggerStoredRecord['status'],
 ): AgentTriggerDeliveryReceipt['status'] {
   if (status === 'batched' || status === 'capability_pending') {
     return 'pending';
   }
-  if (status === 'capability_staging') {
+  if (status === 'capability_staging' || status === 'joining') {
     return 'staging';
   }
   if (status === 'capability_dead') {
@@ -399,8 +482,12 @@ export function createAgentTriggerService(deps: AgentTriggerServiceDeps = {}): A
     throw new TypeError('purgeRecoveryLimit must be a positive integer');
   }
   let boundOrigin: string | undefined;
+  const bindDispatch = (address: AgentTriggerServiceOptions['address']) => {
+    boundOrigin = selfOriginFromAddress(address) ?? boundOrigin;
+  };
   let backgroundCompletionResultBatchSize = 8;
   let backgroundCompletionReceiptBatching = AGENT_BACKGROUND_COMPLETION_RECEIPT_BATCHING_DEFAULT;
+  let completionSettleMs = AGENT_COMPLETION_SETTLE_MS_DEFAULT;
   let completionWaitMaxIntervalMs = WAITING_RETRY_CAP_MS;
   let deliveryEngine: AgentTriggerDeliveryEngine | undefined;
   let initializePromise: Promise<void> | undefined;
@@ -422,7 +509,11 @@ export function createAgentTriggerService(deps: AgentTriggerServiceDeps = {}): A
     },
     mintToken:
       deps.mintToken ??
-      ((principal) => generateAgentTriggerToken(principal.userId, AGENT_TRIGGER_TOKEN_TTL)),
+      ((principal, _envelope, digest) =>
+        digest == null
+          ? generateAgentTriggerToken(principal.userId, AGENT_TRIGGER_TOKEN_TTL)
+          : generateFixedScheduleToken(principal, digest, AGENT_TRIGGER_TOKEN_TTL)),
+    skipForBalance: deps.skipForBalance,
     ...(deps.fetch != null && { fetch: deps.fetch }),
     ...(deps.getTimezone != null && { getTimezone: deps.getTimezone }),
     ...(deps.prepareContinue != null && {
@@ -461,22 +552,83 @@ export function createAgentTriggerService(deps: AgentTriggerServiceDeps = {}): A
     }
   };
 
+  /** An event is checked against its API key when its run starts. */
+  const requireApiKey = async ({ mode, event, principal, target }: AgentTriggerEnvelope) => {
+    if (deps.authorizeKey == null || event.source.type !== 'remote_api_key') return;
+    const { userId, tenantId } = principal;
+    const held = await deps.authorizeKey({ userId, tenantId }, target.agentId, event.source.id);
+    if (held.ok) return;
+    const gone = held.reason === 'key';
+    throw new AgentTriggerExecutionError(
+      gone
+        ? 'The API key of this event no longer exists.'
+        : 'The API key of this event may no longer run this agent.',
+      {
+        mode,
+        certainty: 'definite',
+        retryable: false,
+        code: gone ? 'API_KEY_GONE' : 'API_KEY_NOT_ALLOWED',
+        status: gone ? 401 : 403,
+      },
+    );
+  };
+
   const dispatchForActivePrincipal = async (
     envelope: unknown,
     options?: {
       signal?: AbortSignal;
       attempt?: number;
+      requeued?: boolean;
       maxAttempts?: number;
       deliveryClaimToken?: string;
+      completionSettleUntil?: Date;
       requiredWorkerCapability?: string;
     },
   ): Promise<AgentTriggerExecutionResult> => {
     const parsed = parseAgentTriggerEnvelope(envelope);
     await requireActivePrincipal(parsed.principal.userId);
     await deps.authorizeSource?.(parsed);
+    await requireApiKey(parsed);
+    if (
+      options?.requiredWorkerCapability === AGENT_TRIGGER_WORKER_CAPABILITY_SUBSCRIPTION_MANUAL_V2
+    ) {
+      if (!deps.recordManualActivity) {
+        throw new AgentTriggerServiceUnavailableError('Manual activity recording is unavailable');
+      }
+      options.signal?.throwIfAborted();
+      await deps.recordManualActivity(parsed);
+    }
     const source = deps.sourceDispatchers?.get(parsed.event.source.type);
     if (source) return source.dispatch(parsed, options);
     return host.dispatch(parsed, options);
+  };
+
+  /** A source with its own dispatcher settles its own deliveries. */
+  const settleSource: NonNullable<
+    AgentTriggerDeliveryEngineDeps['settleSourceBeforeDeadLetter']
+  > = async (envelope, failure) => {
+    let parsed: AgentTriggerEnvelope | undefined;
+    try {
+      parsed = parseAgentTriggerEnvelope(envelope);
+    } catch {
+      /* A malformed envelope names no source. */
+    }
+    const source = parsed && deps.sourceDispatchers?.get(parsed.event.source.type);
+    if (parsed && source?.settleBeforeDeadLetter)
+      return source.settleBeforeDeadLetter(parsed, failure);
+    if (parsed?.event.source.type === SUBSCRIPTION_SOURCE && refusedForGood(failure)) {
+      try {
+        await deps.settleGivenUp?.(parsed, failure);
+      } catch (error) {
+        if (Date.now() - failure.attemptedAt.getTime() < RECORD_FOR_MS) throw error;
+        logger.error('[agent-triggers] gave up putting an event on record', {
+          deliveryId: parsed.deliveryId,
+          code: failure.code,
+          ...getSafeErrorMetadata(error),
+        });
+      }
+    }
+    await deps.settleSourceBeforeDeadLetter?.(envelope, failure);
   };
 
   const drainUser = async (userId: string): Promise<void> => {
@@ -502,7 +654,7 @@ export function createAgentTriggerService(deps: AgentTriggerServiceDeps = {}): A
     }
   };
 
-  const recoverPurges = (): Promise<boolean> => {
+  const recoverPurges = withDetachedTelemetry((): Promise<boolean> => {
     if (deps.methods == null || stopping) {
       return Promise.resolve(false);
     }
@@ -632,7 +784,7 @@ export function createAgentTriggerService(deps: AgentTriggerServiceDeps = {}): A
       });
     purgeRecoveryPromise = current;
     return current;
-  };
+  }, 'trigger');
 
   const startPurgeRecovery = (): void => {
     void purgeRecoveryLoop?.start();
@@ -643,34 +795,37 @@ export function createAgentTriggerService(deps: AgentTriggerServiceDeps = {}): A
    * claim pass always runs: a matching delivery may already be due here without
    * having moved. Best effort: a missed expedite only means the delivery
    * re-checks at its backoff instead of immediately. */
-  const expediteCompletions = (
-    input: AgentTriggerCompletionExpedite,
-    sourceIds: readonly string[] = 'user' in input && input.taskIds != null
-      ? [SUBAGENT_COMPLETION_SOURCE]
-      : COMPLETION_WAKEUP_SOURCES,
-  ): void => {
-    const expedite = deps.methods?.expediteAgentTriggerDeliveries;
-    if (expedite == null || !deliveryReady || stopping) {
-      return;
-    }
-    void runAsSystem(() =>
-      expedite({
-        ...('user' in input
-          ? {
-              user: input.user,
-              conversationId: input.conversationId,
-              ...(input.taskIds != null && { taskIds: input.taskIds }),
-            }
-          : { deliveryKeys: input.deliveryKeys }),
-        sourceIds,
-        now: new Date(),
-      }),
-    )
-      .then(() => deliveryEngine?.wake())
-      .catch((error) =>
-        logger.warn('[agent-triggers] failed to expedite waiting completion deliveries:', error),
-      );
-  };
+  const expediteCompletions = withDetachedTelemetry(
+    (
+      input: AgentTriggerCompletionExpedite,
+      sourceIds: readonly string[] = 'user' in input && input.taskIds != null
+        ? [SUBAGENT_COMPLETION_SOURCE]
+        : COMPLETION_WAKEUP_SOURCES,
+    ): void => {
+      const expedite = deps.methods?.expediteAgentTriggerDeliveries;
+      if (expedite == null || !deliveryReady || stopping) {
+        return;
+      }
+      void runAsSystem(() =>
+        expedite({
+          ...('user' in input
+            ? {
+                user: input.user,
+                conversationId: input.conversationId,
+                ...(input.taskIds != null && { taskIds: input.taskIds }),
+              }
+            : { deliveryKeys: input.deliveryKeys }),
+          sourceIds,
+          now: new Date(),
+        }),
+      )
+        .then(() => deliveryEngine?.wake())
+        .catch((error) =>
+          logger.warn('[agent-triggers] failed to expedite waiting completion deliveries:', error),
+        );
+    },
+    'trigger',
+  );
 
   let unsubscribeGenerationSettled: (() => void) | undefined;
 
@@ -694,13 +849,15 @@ export function createAgentTriggerService(deps: AgentTriggerServiceDeps = {}): A
 
   return {
     isReady: () => readyMethods() != null,
+    bindDispatch,
     initialize: (options = {}) => {
       backgroundCompletionResultBatchSize = options.completionResultBatchSize ?? 8;
       backgroundCompletionReceiptBatching =
         options.completionReceiptBatching ?? AGENT_BACKGROUND_COMPLETION_RECEIPT_BATCHING_DEFAULT;
+      completionSettleMs = options.completionSettleMs ?? AGENT_COMPLETION_SETTLE_MS_DEFAULT;
       completionWaitMaxIntervalMs =
         options.idlePolling?.completionWaitMaxIntervalMs ?? WAITING_RETRY_CAP_MS;
-      boundOrigin = selfOriginFromAddress(options.address) ?? boundOrigin;
+      bindDispatch(options.address);
       if (deps.methods == null || deliveryReady) {
         return Promise.resolve();
       }
@@ -719,12 +876,17 @@ export function createAgentTriggerService(deps: AgentTriggerServiceDeps = {}): A
         requireDeliveryOrigin(boundOrigin);
         purgeRecoveryLoop = createIdleRecoveryLoop({
           intervalMs: purgeRecoveryIntervalMs,
-          maxIdleIntervalMs:
-            options.idlePolling?.maintenanceMaxIntervalMs ??
-            Math.max(purgeRecoveryIntervalMs, DEFAULT_PURGE_RECOVERY_MAX_IDLE_INTERVAL_MS),
+          maxIdleIntervalMs: resolveIdleCeilingMs({
+            intervalMs: purgeRecoveryIntervalMs,
+            defaultMs:
+              options.idlePolling?.maintenanceMaxIntervalMs ??
+              Math.max(purgeRecoveryIntervalMs, DEFAULT_PURGE_RECOVERY_MAX_IDLE_INTERVAL_MS),
+            ceilingMs: options.idleCeilingMs,
+          }),
           scan: recoverPurges,
-          onError: (error) =>
-            logger.error('[agent-triggers] durable delivery maintenance failed:', error),
+          onError: withDetachedTelemetry((error: unknown) => {
+            logger.error('[agent-triggers] durable delivery maintenance failed:', error);
+          }, 'trigger'),
         });
         await methods.ensureAgentTriggerDeliveryIndexes();
         if (stopping || isShutdownInProgress()) {
@@ -732,29 +894,32 @@ export function createAgentTriggerService(deps: AgentTriggerServiceDeps = {}): A
             'Durable agent trigger delivery cannot start during shutdown',
           );
         }
+        const deliveryCeilingMs =
+          options.idleCeilingMs ?? options.idlePolling?.deliveryMaxIntervalMs;
         deliveryEngine = createAgentTriggerDeliveryEngine(
           {
             store: createDeliveryStore(
               methods,
               supportsDetachedActionCompletion,
               () => purgeRecoveryLoop?.wake(),
-              [...(deps.sourceDispatchers?.values() ?? [])].flatMap((source) => [
-                source.workerCapability,
-              ]),
+              [
+                ...[...(deps.sourceDispatchers?.values() ?? [])].map(
+                  (source) => source.workerCapability,
+                ),
+                ...(deps.recordManualActivity
+                  ? [AGENT_TRIGGER_WORKER_CAPABILITY_SUBSCRIPTION_MANUAL_V2]
+                  : []),
+              ],
             ),
             dispatch: dispatchForActivePrincipal,
-            ...(deps.settleSourceBeforeDeadLetter != null && {
-              settleSourceBeforeDeadLetter: deps.settleSourceBeforeDeadLetter,
-            }),
+            settleSourceBeforeDeadLetter: settleSource,
           },
           {
             ...deps.deliveryOptions,
             ...(options.deadLetterRetentionDays != null && {
               deadLetterRetentionMs: options.deadLetterRetentionDays * 24 * 60 * 60_000,
             }),
-            ...(options.idlePolling?.deliveryMaxIntervalMs != null && {
-              maxIdleTickMs: options.idlePolling.deliveryMaxIntervalMs,
-            }),
+            ...(deliveryCeilingMs != null && { maxIdleTickMs: deliveryCeilingMs }),
           },
         );
         deliveryReady = true;
@@ -825,6 +990,23 @@ export function createAgentTriggerService(deps: AgentTriggerServiceDeps = {}): A
         replayed: queued.replayed,
       };
     },
+    join: async (envelope, options) => {
+      const methods = requireMethods();
+      // A store without join-only admission joins nothing: the caller routes the event as before.
+      if (methods.joinAgentTriggerBatch == null) return { joined: false };
+      const join = methods.joinAgentTriggerBatch;
+      const prepared = prepareAgentTriggerDelivery(envelope, options);
+      await requireActivePrincipal(String(prepared.user));
+      const result = await runAsSystem(async () =>
+        withMaintenanceRecovery(
+          () => join(prepared),
+          () => purgeRecoveryLoop?.wake(),
+        ),
+      );
+      return result.joined
+        ? { joined: true, replayed: result.replayed, deliveryKey: result.delivery.deliveryKey }
+        : { joined: false };
+    },
     getDelivery: (deliveryKey) =>
       runAsSystem(async () => requireMethods().getAgentTriggerDelivery(deliveryKey)),
     getDeliveryStatus: (deliveryKey, userId, sourceKeyId, tenantId) =>
@@ -833,11 +1015,14 @@ export function createAgentTriggerService(deps: AgentTriggerServiceDeps = {}): A
       ),
     getDeadLetters: (limit) =>
       runAsSystem(async () => requireMethods().getAgentTriggerDeadLetters(limit)),
-    requeue: (id, availableAt = new Date()) =>
+    requeue: (id, availableAt = new Date(), scope) =>
       runAsSystem(async () => {
         const methods = requireMethods();
         const revived = await withMaintenanceRecovery(
-          () => methods.requeueAgentTriggerDelivery(id, availableAt),
+          () =>
+            scope == null
+              ? methods.requeueAgentTriggerDelivery(id, availableAt)
+              : methods.requeueAgentTriggerDelivery(id, availableAt, scope),
           () => purgeRecoveryLoop?.wake(),
         );
         if (revived != null) {
@@ -900,6 +1085,7 @@ export function createAgentTriggerService(deps: AgentTriggerServiceDeps = {}): A
       }),
     getBackgroundCompletionResultBatchSize: () => backgroundCompletionResultBatchSize,
     getBackgroundCompletionReceiptBatching: () => backgroundCompletionReceiptBatching,
+    getCompletionSettleMs: () => completionSettleMs,
     getCompletionWaitMaxIntervalMs: () => completionWaitMaxIntervalMs,
     expediteCompletionWakeups: (input) => expediteCompletions(input),
     releaseBackgroundToolResultClaims: (input) =>
