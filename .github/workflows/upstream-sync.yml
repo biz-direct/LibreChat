@@ -32,8 +32,39 @@ env:
   UPSTREAM_URL: https://github.com/LibreChat-AI/LibreChat.git
 
 jobs:
+  # Fails a publication early. Only a job in the environment can see its secret, so this one checks
+  # that the key exists; it runs no repository code.
+  preflight:
+    if: inputs.publish && github.repository == 'biz-direct/LibreChat' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: upstream-sync
+    permissions:
+      actions: read
+    steps:
+      - name: Require the GitHub App and a main-only environment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APP_ID: ${{ vars.UPSTREAM_SYNC_APP_ID }}
+          HAS_KEY: ${{ secrets.UPSTREAM_SYNC_APP_PRIVATE_KEY != '' }}
+        run: |
+          set -euo pipefail
+          refuse() { echo "::error::$1 See .github/UPSTREAM_SYNC.md. Dry runs need no setup."; exit 1; }
+          environment=repos/biz-direct/LibreChat/environments/upstream-sync
+          custom="$(gh api "$environment" --jq '.deployment_branch_policy.custom_branch_policies == true')" ||
+            refuse 'Could not read the upstream-sync environment.'
+          [[ "$custom" == true ]] || refuse 'Restrict the upstream-sync environment to the main branch.'
+          allowed="$(gh api "$environment/deployment-branch-policies" --jq '[.branch_policies[] | "\(.type):\(.name)"] | join(",")')" ||
+            refuse 'Could not read the branch policy of the upstream-sync environment.'
+          [[ "$allowed" == branch:main ]] || refuse 'Only the main branch may use the upstream-sync environment.'
+          [[ -n "$APP_ID" ]] || refuse 'Set the UPSTREAM_SYNC_APP_ID variable.'
+          [[ "$HAS_KEY" == true ]] || refuse 'Set UPSTREAM_SYNC_APP_PRIVATE_KEY in the upstream-sync environment.'
+
   plan:
-    if: github.repository == 'biz-direct/LibreChat' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    needs: preflight
+    if: >-
+      !cancelled() && (needs.preflight.result == 'success' || !inputs.publish) &&
+      github.repository == 'biz-direct/LibreChat' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
@@ -41,16 +72,6 @@ jobs:
       base: ${{ steps.merge.outputs.base }}
       upstream: ${{ steps.merge.outputs.upstream }}
     steps:
-      - name: Require the GitHub App before planning a publication
-        if: inputs.publish
-        env:
-          APP_ID: ${{ vars.UPSTREAM_SYNC_APP_ID }}
-          HAS_KEY: ${{ secrets.UPSTREAM_SYNC_APP_PRIVATE_KEY != '' }}
-        run: |
-          if [[ -z "$APP_ID" || "$HAS_KEY" != true ]]; then
-            echo '::error::Publishing needs a GitHub App: set the UPSTREAM_SYNC_APP_ID variable and the UPSTREAM_SYNC_APP_PRIVATE_KEY secret (see .github/UPSTREAM_SYNC.md). Dry runs need neither.'
-            exit 1
-          fi
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
@@ -64,7 +85,10 @@ jobs:
           bash .github/scripts/upstream-release.sh "$TAG" "$ALLOW_PRERELEASE" "$UPSTREAM_URL"
       - name: Prepare merge without running upstream code
         id: merge
-        run: bash -c "$(git show "$GITHUB_SHA":.github/scripts/upstream-sync.sh)" -- refs/sync/base refs/sync/upstream "$TAG" >> "$GITHUB_OUTPUT"
+        run: |
+          set -euo pipefail
+          script="$(git show "$GITHUB_SHA":.github/scripts/upstream-sync.sh)"
+          bash -c "$script" -- refs/sync/base refs/sync/upstream "$TAG" >> "$GITHUB_OUTPUT"
       - name: Report plan
         env:
           STATUS: ${{ steps.merge.outputs.status }}
@@ -78,6 +102,7 @@ jobs:
     if: inputs.publish && needs.plan.outputs.status == 'ready'
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    environment: upstream-sync
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -92,9 +117,16 @@ jobs:
           set -euo pipefail
           git fetch --no-tags "$FORK_URL" refs/heads/dev:refs/sync/base
           bash .github/scripts/upstream-release.sh "$TAG" "$ALLOW_PRERELEASE" "$UPSTREAM_URL"
-          test "$(git rev-parse refs/sync/base)" = "$BASE"
-          test "$(git rev-parse 'refs/sync/upstream^{commit}')" = "$UPSTREAM"
-          bash -c "$(git show "$GITHUB_SHA":.github/scripts/upstream-sync.sh)" -- refs/sync/base refs/sync/upstream "$TAG" >> "$GITHUB_OUTPUT"
+          if [[ "$(git rev-parse refs/sync/base)" != "$BASE" ]]; then
+            echo '::error::dev moved since planning. Dispatch again.'
+            exit 1
+          fi
+          if [[ "$(git rev-parse 'refs/sync/upstream^{commit}')" != "$UPSTREAM" ]]; then
+            echo "::error::$TAG moved upstream since planning. Find out why before dispatching again."
+            exit 1
+          fi
+          script="$(git show "$GITHUB_SHA":.github/scripts/upstream-sync.sh)"
+          bash -c "$script" -- refs/sync/base refs/sync/upstream "$TAG" >> "$GITHUB_OUTPUT"
       # Minted only after the merge is prepared, so no earlier step can see it. GITHUB_TOKEN cannot
       # push commits that change workflow files, and its pull requests do not start CI.
       - name: Mint a short-lived token for this repository only
@@ -117,8 +149,10 @@ jobs:
           set -euo pipefail
           # setup-git uses an ephemeral credential helper, not a token in the remote URL.
           gh auth setup-git
-          if git ls-remote --exit-code --heads origin "$BRANCH" >/dev/null; then
-            echo 'Candidate already exists; refusing to overwrite it. Inspect the existing branch/PR.' >&2
+          # Empty output means no such branch; a failed lookup stops the job here.
+          existing="$(git ls-remote --heads origin "refs/heads/$BRANCH")"
+          if [[ -n "$existing" ]]; then
+            echo '::error::Candidate already exists; refusing to overwrite it. Inspect the existing branch/PR.'
             exit 1
           fi
           git -c core.hooksPath=/dev/null push origin "HEAD:refs/heads/$BRANCH"
